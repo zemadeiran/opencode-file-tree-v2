@@ -7,6 +7,7 @@ import {
   Show,
   type Component,
 } from "solid-js"
+import { SyntaxStyle, pathToFiletype } from "@opentui/core"
 import { readFile, readdir, stat } from "node:fs/promises"
 import * as path from "node:path"
 
@@ -31,7 +32,6 @@ const IGNORED_EXTS = new Set([
 ])
 
 const MAX_PREVIEW_BYTES = 512 * 1024
-const MAX_PREVIEW_LINES = 200
 
 interface Entry {
   name: string
@@ -40,11 +40,11 @@ interface Entry {
   children?: Entry[]
 }
 
-async function listDir(dir: string): Promise<Entry[]> {
+async function listDir(dir: string, showHidden = false): Promise<Entry[]> {
   const names = await readdir(dir)
   const out: Entry[] = []
   for (const name of names) {
-    if (name.startsWith(".")) continue
+    if (!showHidden && name.startsWith(".")) continue
     const p = path.join(dir, name)
     let st
     try {
@@ -84,10 +84,11 @@ const Rows: Component<{
           onMouseDown={(event: { button?: number } | undefined) => {
             if (event?.button === 2) return
             if (entry.isDir) props.onDir(entry)
-            else props.onFile(entry)
           }}
           onMouseUp={(event: { button?: number } | undefined) => {
             if (event?.button === 2) props.onContext(entry)
+            // on release: a dialog opened on press gets the release as a backdrop click and closes
+            else if (!entry.isDir) props.onFile(entry)
           }}
         >
           <text>
@@ -114,40 +115,76 @@ const Rows: Component<{
 
 // --- preview ----------------------------------------------------------------
 
-const Preview: Component<{ filePath: string; onClose: () => void }> = (props) => {
-  const [content] = createResource(
-    () => props.filePath,
-    async (filePath) => {
-      try {
-        const buffer = await readFile(filePath)
-        if (buffer.byteLength > MAX_PREVIEW_BYTES) {
-          return "… file is too large to preview"
-        }
-        const all = buffer.toString("utf8").split("\n")
-        return (
-          all
-            .slice(0, MAX_PREVIEW_LINES)
-            .map((line, i) => `${String(i + 1).padStart(4)}  ${line}`)
-            .join("\n") +
-          (all.length > MAX_PREVIEW_LINES
-            ? `\n… (${all.length - MAX_PREVIEW_LINES} more lines)`
-            : "")
-        )
-      } catch (err) {
-        return `… could not read file: ${err}`
-      }
-    },
-  )
+type Color = never
+type Theme = {
+  syntax: Record<
+    | "comment" | "keyword" | "function" | "variable" | "string"
+    | "number" | "type" | "operator" | "punctuation",
+    Color
+  >
+  text: { base: Color; muted: Color }
+}
 
+// Maps tree-sitter highlight scopes to the syntax colors of the active OpenCode theme.
+function syntaxStyle(theme: Theme, owner: unknown) {
+  const c = theme.syntax
+  return SyntaxStyle.fromStyles(
+    {
+      default: { fg: theme.text.base },
+      comment: { fg: c.comment, italic: true },
+      keyword: { fg: c.keyword, bold: true },
+      string: { fg: c.string },
+      number: { fg: c.number },
+      boolean: { fg: c.number },
+      constant: { fg: c.number },
+      function: { fg: c.function },
+      "function.method": { fg: c.function },
+      type: { fg: c.type },
+      constructor: { fg: c.type },
+      variable: { fg: c.variable },
+      property: { fg: c.variable },
+      operator: { fg: c.operator },
+      punctuation: { fg: c.punctuation },
+      tag: { fg: c.keyword },
+      attribute: { fg: c.function },
+    },
+    owner as never,
+  )
+}
+
+async function readPreview(filePath: string): Promise<string> {
+  try {
+    const buffer = await readFile(filePath)
+    if (buffer.byteLength > MAX_PREVIEW_BYTES) return "… file is too large to preview"
+    return buffer.toString("utf8")
+  } catch (err) {
+    return `… could not read file: ${err}`
+  }
+}
+
+const PreviewDialog: Component<{ filePath: string; content: string; style: SyntaxStyle }> = (
+  props,
+) => {
+  const context = usePlugin()
+  const height = () => Math.max(10, context.renderer.height - 10)
   return (
-    <box flexDirection="column" marginTop={1} paddingTop={1} border={["top"]}>
+    <box flexDirection="column" paddingLeft={2} paddingRight={2} paddingBottom={1}>
       <box flexDirection="row" paddingBottom={1}>
-        <text>{path.basename(props.filePath)}</text>
-        <box marginLeft={2} onMouseDown={props.onClose}>
-          <text>[close]</text>
+        <text>{context.ui.format.path(props.filePath)}</text>
+        <box marginLeft={2}>
+          <text>esc to close</text>
         </box>
       </box>
-      <text>{content.loading ? "loading…" : (content() ?? "")}</text>
+      <scrollbox height={height()} focused>
+        <line_number fg={(context.theme as unknown as Theme).text.muted} minWidth={3} paddingRight={1}>
+          <code
+            content={props.content}
+            filetype={pathToFiletype(props.filePath)}
+            syntaxStyle={props.style}
+            drawUnstyledText
+          />
+        </line_number>
+      </scrollbox>
     </box>
   )
 }
@@ -158,7 +195,9 @@ const Tree: Component<{ sessionID?: string }> = (props) => {
   const context = usePlugin()
   const [entries, setEntries] = createSignal<Entry[]>([])
   const [expanded, setExpanded] = createSignal<Set<string>>(new Set())
-  const [preview, setPreview] = createSignal<string | null>(null)
+  const [settings, setSettings] = context.storage.store("file-tree", {
+    initial: { showHidden: false },
+  })
   const [version, setVersion] = createSignal(0)
 
   const session = () =>
@@ -193,7 +232,7 @@ const Tree: Component<{ sessionID?: string }> = (props) => {
     () => `${root()}#${version()}`,
     async (key) => {
       const dir = key.slice(0, key.indexOf("#"))
-      const fresh = await listDir(dir)
+      const fresh = await listDir(dir, settings.showHidden)
       setExpanded(new Set<string>())
       setEntries(fresh)
       return fresh
@@ -227,7 +266,7 @@ const Tree: Component<{ sessionID?: string }> = (props) => {
       set.delete(entry.path)
     } else {
       set.add(entry.path)
-      updateChildren(entry.path, await listDir(entry.path).catch(() => []))
+      updateChildren(entry.path, await listDir(entry.path, settings.showHidden).catch(() => []))
     }
     setExpanded(set)
   }
@@ -272,13 +311,33 @@ const Tree: Component<{ sessionID?: string }> = (props) => {
       title: entry.name,
       options: [
         {
+          title: "Open this folder in the tree",
+          description: "Changes the tree view, not the session",
+          value: "open",
+        },
+        {
           title: "Set session working directory here",
           description: context.ui.format.path(entry.path),
           value: "move",
         },
       ],
     })
+    if (choice === "open") setNavRoot(entry.path)
     if (choice === "move") await moveTo(entry)
+  }
+
+  const openFile = async (entry: Entry) => {
+    try {
+      const content = await readPreview(entry.path)
+      const style = syntaxStyle(context.theme as unknown as Theme, context.renderer.nativeScene)
+      context.ui.dialog.show(
+        () => <PreviewDialog filePath={entry.path} content={content} style={style} />,
+        () => style.destroy(),
+      )
+      context.ui.dialog.set({ size: "xlarge" })
+    } catch (err) {
+      context.ui.toast.show({ title: "File tree", message: `Preview failed: ${err}`, variant: "error" })
+    }
   }
 
   // Keyboard path to move the session without the mouse.
@@ -298,6 +357,23 @@ const Tree: Component<{ sessionID?: string }> = (props) => {
         palette: true,
         slash: { name: "tree-refresh" },
         run: () => setVersion((v) => v + 1),
+      },
+      {
+        id: "file-tree.toggle-hidden",
+        title: "File tree: show or hide dotfiles",
+        palette: true,
+        slash: { name: "tree-toggle-hidden" },
+        run: async () => {
+          await setSettings((draft) => {
+            draft.showHidden = !draft.showHidden
+          })
+          setVersion((v) => v + 1)
+          context.ui.toast.show({
+            title: "File tree",
+            message: settings.showHidden ? "Dotfiles shown" : "Dotfiles hidden",
+            variant: "info",
+          })
+        },
       },
       {
         id: "file-tree.move-here",
@@ -322,13 +398,18 @@ const Tree: Component<{ sessionID?: string }> = (props) => {
 
   return (
     <box flexDirection="column">
-      <box flexDirection="row" paddingBottom={1}>
+      <box flexDirection="row">
         <box onMouseDown={goUp}>
           <text>⬆ up</text>
         </box>
-        <box marginLeft={2}>
-          <text>{context.ui.format.path(root())}</text>
-        </box>
+        <Show when={navRoot() !== undefined}>
+          <box marginLeft={2} onMouseDown={() => setNavRoot(undefined)}>
+            <text>⌂ session</text>
+          </box>
+        </Show>
+      </box>
+      <box paddingBottom={1}>
+        <text>{context.ui.format.path(root())}</text>
       </box>
       <Show when={rootListing.error}>
         <box paddingBottom={1}>
@@ -344,14 +425,11 @@ const Tree: Component<{ sessionID?: string }> = (props) => {
             expanded={expanded()}
             current={root()}
             onDir={trackDir}
-            onFile={(file) => setPreview(file.path)}
+            onFile={openFile}
             onContext={contextMenu}
           />
         )}
       </For>
-      <Show when={preview()}>
-        <Preview filePath={preview()!} onClose={() => setPreview(null)} />
-      </Show>
     </box>
   )
 }
